@@ -1,0 +1,117 @@
+#!/bin/bash
+# Vespera Linux live: the first program the kernel runs from the initramfs.
+# Finds the CD, DVD, USB stick or memory card holding this Vespera release,
+# starts the compressed system from it with a RAM layer for changes, and
+# hands over to /sbin/init. The system stays on the media: only what is used
+# is read into memory.
+#
+# It finds the release on:
+#   - a CD/DVD, or a USB stick written byte for byte (Rufus "DD mode",
+#     Etcher, dd): ISO 9660 file system;
+#   - a USB stick where the files were copied (Rufus "ISO mode", or by hand):
+#     FAT32, exFAT, NTFS or ext4;
+#   - an .iso file on a stick (Ventoy, or the ISO simply copied onto it).
+# vespera/id must match the id in this initramfs, so another Vespera release
+# (other version, edition or 32/64-bit) on a second stick is not used.
+export PATH=/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+ID=$(cat /vespera-id)
+shopt -s nullglob nocaseglob
+
+rescue() {
+    echo
+    echo "Vespera live: $*"
+    echo "Disks and file systems found:"
+    local d
+    for d in $(devices); do
+        printf '  %-14s %s\n' "$d" "$(blkid -c /dev/null -o value -s TYPE "$d" 2>/dev/null || echo "-")"
+    done
+    echo "Starting a rescue shell. Type 'exit' to look again."
+    setsid -c bash -i || bash -i
+}
+
+# Block devices that can hold the release, whole disks and partitions.
+devices() {
+    local name
+    while read -r _ _ _ name; do
+        case $name in
+            sr*|sd*|vd*|hd*|mmcblk*|nvme*) [ -b "/dev/$name" ] && echo "/dev/$name" ;;
+        esac
+    done < /proc/partitions                      # the header line matches no name
+    for name in /dev/sr*; do echo "$name"; done          # CD drives with no disc yet
+}
+
+# Is the release mounted at $1?
+is_vespera() { [ -f "$1/vespera/root.sfs" ] && [ "$(cat "$1/vespera/id" 2>/dev/null)" = "$ID" ]; }
+
+echo "Vespera Linux live: looking for the boot media..."
+for m in loop squashfs overlay isofs udf vfat nls_cp437 nls_iso8859-1 nls_utf8 exfat ntfs3 ntfs \
+         sr_mod xhci_pci ehci_pci ohci_pci uhci_hcd usb_storage uas \
+         mmc_block sdhci_pci sdhci_acpi rtsx_pci_sdmmc rtsx_usb_sdmmc usbhid hid_generic; do
+    modprobe -q "$m" 2>/dev/null
+done
+
+mkdir -p /mnt/host /mnt/media /mnt/system /mnt/rw /mnt/root
+host=          # the device, when the release is an .iso file on it
+found=
+look() {
+    local dev type opts iso
+    for dev in $(devices); do
+        type=$(blkid -c /dev/null -o value -s TYPE "$dev" 2>/dev/null) || continue
+        case $type in
+            iso9660|udf|vfat|exfat|ext4|ext3|ext2) ;;
+            ntfs) type=ntfs3; grep -qw ntfs3 /proc/filesystems || type=ntfs ;;
+            *) continue ;;
+        esac
+        opts=ro
+        mount -t "$type" -o "$opts" "$dev" /mnt/host 2>/dev/null || continue
+        if is_vespera /mnt/host; then
+            mount --move /mnt/host /mnt/media; found=$dev; return 0
+        fi
+        # An .iso file on the stick (Ventoy and similar): look in the top
+        # folders for vespera*.iso and use the one that is this release.
+        for iso in /mnt/host/vespera*.iso /mnt/host/*/vespera*.iso /mnt/host/*/*/vespera*.iso; do
+            if mount -t iso9660 -o ro,loop "$iso" /mnt/media 2>/dev/null; then
+                if is_vespera /mnt/media; then host=$dev; found="$dev (${iso#/mnt/host})"; return 0; fi
+                umount /mnt/media
+            fi
+        done
+        umount /mnt/host
+    done
+    return 1
+}
+
+while :; do
+    for try in $(seq 1 30); do          # USB sticks and old CD drives can take a while
+        look && break 2
+        sleep 1
+    done
+    rescue "could not find the Vespera CD, USB stick or ISO file."
+done
+echo "Found it on $found."
+
+mount -t squashfs -o ro,loop /mnt/media/vespera/root.sfs /mnt/system ||
+    rescue "could not open the compressed system (vespera/root.sfs)."
+mount -t tmpfs -o mode=755 tmpfs /mnt/rw
+mkdir -p /mnt/rw/upper /mnt/rw/work
+mount -t overlay overlay \
+    -o lowerdir=/mnt/system,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work /mnt/root ||
+    rescue "could not start the live system."
+
+# Keep the boot media and the original system reachable, for vespera-install.
+mkdir -p /mnt/root/media/vespera-cd /mnt/root/media/vespera-system
+if [ -n "$host" ]; then
+    mkdir -p /mnt/root/media/vespera-usb
+    mount --move /mnt/host /mnt/root/media/vespera-usb
+fi
+mount --move /mnt/media  /mnt/root/media/vespera-cd
+mount --move /mnt/system /mnt/root/media/vespera-system
+touch /mnt/root/etc/vespera-live
+# There is no disk to check: tell the checkfs boot script to skip.
+touch /mnt/root/fastboot
+
+exec switch_root /mnt/root /sbin/init

@@ -1,0 +1,123 @@
+#!/bin/bash
+# vespera-keyboard: choose the keyboard layout of the text console and the
+# desktop, now and at every start.
+#
+#   vespera-keyboard            show the layouts and ask
+#   vespera-keyboard it         Italian
+#   vespera-keyboard --list     only show the layouts
+#   vespera-keyboard --current  print the layout in use
+#   vespera-keyboard --root DIR --save it   (installer) set it in another system
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin
+
+# code  console keymap  X layout  X variant  X options  name
+LAYOUTS='us     us            us     -   -                   English (US)
+uk     uk            gb     -   -                   English (UK)
+it     it            it     -   -                   Italian
+de     de            de     -   -                   German
+fr     fr            fr     -   -                   French
+es     es            es     -   -                   Spanish
+latam  la-latin1     latam  -   -                   Spanish (Latin America)
+pt     pt-latin1     pt     -   -                   Portuguese
+br     br-abnt2      br     -   -                   Portuguese (Brazil)
+be     be-latin1     be     -   -                   Belgian
+nl     nl            nl     -   -                   Dutch
+ch-de  de_CH-latin1  ch     -   -                   Swiss German
+ch-fr  fr_CH         ch     fr  -                   Swiss French
+dk     dk            dk     -   -                   Danish
+no     no            no     -   -                   Norwegian
+se     sv-latin1     se     -   -                   Swedish
+fi     fi            fi     -   -                   Finnish
+pl     pl            pl     -   -                   Polish
+cz     cz-lat2       cz     -   -                   Czech
+hu     hu            hu     -   -                   Hungarian
+tr     trq           tr     -   -                   Turkish
+ru     ru            us,ru  -   grp:alt_shift_toggle Russian (Alt+Shift switches)
+jp     jp106         jp     -   -                   Japanese'
+
+root=
+xconf=/etc/X11/xorg.conf.d/00-keyboard.conf
+
+lookup() { awk -v c="$1" '$1 == c' <<< "$LAYOUTS"; }
+
+current() {
+    local k
+    k=$(sed -n 's/^KEYMAP="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$root/etc/sysconfig/console" 2>/dev/null | tail -n1)
+    awk -v k="${k:-us}" '$2 == k {print $1; exit}' <<< "$LAYOUTS"
+}
+
+list() {
+    echo "Keyboard layouts:"
+    awk '{c=$1; $1=$2=$3=$4=$5=""; sub(/^ +/, ""); printf "  %-6s %s\n", c, $0}' <<< "$LAYOUTS"
+}
+
+# Write the settings used at every start (needs root).
+save() {
+    local code=$1 km xl xv xo
+    read -r _ km xl xv xo _ <<< "$(lookup "$code")"
+    local con=$root/etc/sysconfig/console
+    touch "$con"
+    sed -i '/^KEYMAP=/d' "$con"
+    if [ "$km" != us ]; then
+        if grep -q '^# End /etc/sysconfig/console' "$con"; then
+            sed -i "/^# End \/etc\/sysconfig\/console/i KEYMAP=\"$km\"" "$con"
+        else
+            echo "KEYMAP=\"$km\"" >> "$con"
+        fi
+    fi
+    install -d "$root/etc/X11/xorg.conf.d"
+    {
+        echo "# Keyboard layout, set by vespera-keyboard."
+        echo 'Section "InputClass"'
+        echo '    Identifier "Keyboard layout"'
+        echo '    MatchIsKeyboard "on"'
+        echo "    Option \"XkbLayout\" \"$xl\""
+        [ "$xv" = - ] || echo "    Option \"XkbVariant\" \"$xv\""
+        [ "$xo" = - ] || echo "    Option \"XkbOptions\" \"$xo\""
+        echo 'EndSection'
+    } > "$root$xconf"
+}
+
+case ${1:-} in
+    --list)    list; exit 0 ;;
+    --current) current; exit 0 ;;
+    --root)    root=${2:?}; shift 2
+               [ "${1:-}" = --save ] && [ -n "$(lookup "${2:-}")" ] || { echo "unknown layout" >&2; exit 1; }
+               save "$2"; exit 0 ;;
+    --system)  # second half, run through sudo: save and load the console keymap
+               code=${2:?}; save "$code"
+               read -r _ km _ <<< "$(lookup "$code")"
+               loadkeys -q "$km" 2>/dev/null || true
+               echo "Keyboard layout set to: $(lookup "$code" | awk '{$1=$2=$3=$4=$5=""; sub(/^ +/, ""); print}')"
+               exit 0 ;;
+esac
+
+code=${1:-}
+if [ -z "$code" ]; then
+    list
+    echo
+    read -rp "Layout code [$(current)]: " code
+    code=${code:-$(current)}
+fi
+if [ -z "$(lookup "$code")" ]; then
+    echo "Unknown layout \"$code\". See: vespera-keyboard --list" >&2
+    [ -t 0 ] && [ -z "${1:-}" ] && read -rp "Press Enter to close." _
+    exit 1
+fi
+
+# On the desktop: change it right away (as the user who runs the desktop).
+if [ -n "${DISPLAY:-}" ]; then
+    read -r _ _ xl xv xo _ <<< "$(lookup "$code")"
+    args=(-layout "$xl" -option "")
+    [ "$xv" = - ] || args+=(-variant "$xv")
+    [ "$xo" = - ] || args+=(-option "$xo")
+    setxkbmap "${args[@]}" || true
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+    "$0" --system "$code"
+else
+    sudo "$0" --system "$code"
+fi
+[ -z "${1:-}" ] && [ -t 0 ] && read -rp "Press Enter to close." _
+exit 0

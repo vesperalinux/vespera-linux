@@ -1,0 +1,205 @@
+#!/bin/bash
+# vespera-install: install Vespera Linux from the live CD/USB to a hard disk.
+# Usage: vespera-install [disk]      e.g. vespera-install sda
+# The whole disk is erased and gets one ext4 partition, with GRUB for
+# BIOS (MBR) start-up and both kernels in the boot menu.
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin
+NAME="Vespera Linux"
+VERSION=$(. /etc/os-release && echo "$VERSION${BUILD_ID:+-$BUILD_ID}")   # e.g. 0.1-rc1
+LABEL=VESPERA
+src=/media/vespera-system
+target=/mnt/vespera-target
+
+die() { echo "vespera-install: $*" >&2; read -rp "Press Enter to close." _ || true; exit 1; }
+[ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+[ -e /etc/vespera-live ] || die "run this from the Vespera live CD or USB stick"
+[ -d "$src/usr" ] || die "the original system is not mounted at $src"
+
+disk=${1:-}
+if [ -z "$disk" ]; then
+    echo "Disks in this computer:"
+    # zram is the compressed swap in RAM, not a real disk.
+    lsblk -dpno NAME,SIZE,MODEL,TYPE | grep ' disk$' | grep -v '^/dev/zram' || true
+    read -rp "Disk to install Vespera on (for example sda): " disk
+fi
+disk=/dev/${disk#/dev/}
+[ -b "$disk" ] || die "$disk does not exist"
+[ "$(lsblk -dno TYPE "$disk")" = disk ] || die "$disk is not a whole disk"
+case $disk in /dev/zram*) die "$disk is memory, not a disk";; esac
+for m in /media/vespera-cd /media/vespera-usb; do      # -usb: the stick holding the .iso file
+    media=$(findmnt -no SOURCE "$m" 2>/dev/null || true)
+    case $media in "$disk"*) die "$disk is the live CD/USB stick itself";; esac
+done
+
+# How this PC started: UEFI or BIOS. The installed system starts the same way.
+efi_target=
+if [ -d /sys/firmware/efi ]; then
+    case $(cat /sys/firmware/efi/fw_platform_size 2>/dev/null) in
+        32) efi_target=i386-efi ;;
+        *)  efi_target=x86_64-efi ;;
+    esac
+    [ -f "/usr/lib/grub/$efi_target/linux.mod" ] || die "this PC has $efi_target firmware, which this \
+version of Vespera cannot start from. Switch the PC to Legacy/CSM (BIOS) mode, or use the other \
+Vespera version (32-bit / 64-bit)."
+    echo "This PC started in UEFI mode: Vespera will be installed for UEFI ($efi_target)."
+fi
+
+size=$(lsblk -bdno SIZE "$disk")
+[ "$size" -ge $((1500 * 1024 * 1024)) ] || die "$disk is too small (at least 1.5 GB needed)"
+
+# Your account. It can also run administrator commands with sudo;
+# there is no separate root password.
+echo
+echo "Create your user account."
+while :; do
+    read -rp "User name (lowercase letters and numbers, e.g. maria): " user
+    if [[ $user =~ ^[a-z][a-z0-9_-]{0,31}$ ]] && [ "$user" != live ] && [ "$user" != root ] &&
+       ! grep -q "^$user:" /etc/passwd; then break; fi
+    echo "Please use lowercase letters, numbers, - or _, starting with a letter."
+done
+read -rp "Your full name (optional): " fullname
+while :; do
+    read -rsp "Password for $user: " pass1; echo
+    read -rsp "Type it again: " pass2; echo
+    if [ "$pass1" != "$pass2" ]; then echo "The two passwords are different."; continue; fi
+    if [ ${#pass1} -lt 5 ]; then echo "Use at least 5 characters."; continue; fi
+    break
+done
+
+echo
+echo "Time zone, as Region/City: for example Europe/Rome, Europe/London,"
+echo "America/New_York, Asia/Tokyo. Press Enter for UTC."
+while :; do
+    read -rp "Time zone [UTC]: " tz
+    tz=${tz:-UTC}
+    if [[ $tz =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] && [ -f "/usr/share/zoneinfo/$tz" ]; then
+        break
+    fi
+    echo "Unknown time zone. To see them all: ls /usr/share/zoneinfo"
+done
+
+echo
+cur=$(vespera-keyboard --current 2>/dev/null || true)
+cur=${cur:-us}
+echo "Keyboard layout, for example us, uk, it, de, fr, es."
+echo "To see all of them: vespera-keyboard --list"
+while :; do
+    read -rp "Keyboard layout [$cur]: " kb
+    kb=${kb:-$cur}
+    if vespera-keyboard --list | awk 'NR > 1 {print $1}' | grep -qxF "$kb"; then break; fi
+    echo "Unknown layout."
+done
+
+echo
+lsblk -po NAME,SIZE,FSTYPE,LABEL,MODEL "$disk"
+echo
+echo "EVERYTHING on $disk will be erased."
+read -rp "Type $disk to continue: " answer
+[ "$answer" = "$disk" ] || die "cancelled, nothing was changed"
+
+echo "Partitioning $disk..."
+partname() { case $disk in *[0-9]) echo "${disk}p$1" ;; *) echo "${disk}$1" ;; esac; }
+# Remove old file system signatures and partition tables first, quietly.
+for p in $(lsblk -lnpo NAME "$disk" | tail -n +2); do wipefs -aq "$p" || true; done
+wipefs -aq "$disk"
+if [ -n "$efi_target" ]; then
+    # UEFI: GPT, a 260 MB EFI system partition, and the system.
+    printf 'label: gpt\n,260M,U\n,,L\n' | sfdisk -q --wipe always --wipe-partitions always "$disk" >/tmp/sfdisk.log 2>&1 ||
+        { cat /tmp/sfdisk.log; die "could not partition $disk"; }
+    esp=$(partname 1); part=$(partname 2)
+else
+    # BIOS: MBR with one partition.
+    printf 'label: dos\n,,L,*\n' | sfdisk -q --wipe always --wipe-partitions always "$disk" >/tmp/sfdisk.log 2>&1 ||
+        { cat /tmp/sfdisk.log; die "could not partition $disk"; }
+    esp=; part=$(partname 1)
+fi
+udevadm settle
+for p in $esp $part; do wipefs -aq "$p"; done
+[ -z "$esp" ] || mkfs.fat -F 32 -n VESPERA_EFI "$esp" >/dev/null
+mkfs.ext4 -F -q -L "$LABEL" "$part"
+
+mkdir -p "$target"
+mount "$part" "$target"
+trap 'umount "$target/boot/efi" 2>/dev/null; umount "$target" 2>/dev/null || true' EXIT
+
+echo "Copying the system (this takes a few minutes on old PCs)..."
+tar -C "$src" -cpf - . | tar -C "$target" -xpf -
+
+echo "Setting up the installed system..."
+# Put back the installed-system versions of files the live system changes.
+keep=/usr/share/vespera/installed
+if [ -d "$keep" ]; then
+    for f in fstab issue inittab system.jwmrc; do cp "$keep/$f" "$target/etc/$f"; done
+else
+    cp /usr/share/vespera/fstab.installed "$target/etc/fstab"
+    cp /usr/share/vespera/issue.installed "$target/etc/issue"
+fi
+rm -f "$target/etc/motd" "$target/etc/sudoers.d/10-live"
+ln -sfn "../usr/share/zoneinfo/$tz" "$target/etc/localtime"
+vespera-keyboard --root "$target" --save "$kb"
+# The root file system by its unique ID (see the boot loader below).
+fsuuid=$(blkid -s UUID -o value "$part")
+sed -i -E "s|^LABEL=$LABEL[[:space:]]+/[[:space:]]|UUID=$fsuuid  /  |" "$target/etc/fstab"
+grep -q "^UUID=$fsuuid " "$target/etc/fstab" || die "could not set the root file system in fstab"
+userdel -R "$target" -r live 2>/dev/null || true
+
+# The user account; root login is locked (use sudo instead).
+useradd -R "$target" -m -c "$fullname" -G wheel,audio,video,input,plugdev "$user"
+printf '%s:%s\n' "$user" "$pass1" | chpasswd -R "$target"
+unset pass1 pass2
+passwd -R "$target" -l root >/dev/null
+
+echo "Installing the boot loader..."
+if [ -n "$efi_target" ]; then
+    # UEFI: GRUB goes to the standard fallback path EFI/BOOT/BOOT*.EFI, which
+    # every UEFI firmware starts without a boot entry in its memory.
+    mkdir -p "$target/boot/efi"
+    mount "$esp" "$target/boot/efi"
+    grub-install --target="$efi_target" --efi-directory="$target/boot/efi" \
+        --boot-directory="$target/boot" --removable --no-nvram
+    printf 'UUID=%s  /boot/efi  vfat  noauto,umask=0077  0 0\n' \
+        "$(blkid -s UUID -o value "$esp")" >> "$target/etc/fstab"
+else
+    grub-install --target=i386-pc --boot-directory="$target/boot" "$disk"
+fi
+partuuid=$(blkid -s PARTUUID -o value "$part")
+cfg=$target/boot/grub/grub.cfg
+# Find the partition by its unique ID, not by its label: another disk
+# (an older install, a USB stick) may also be labelled VESPERA.
+cat > "$cfg" << EOF
+# Begin /boot/grub/grub.cfg
+set default=0
+set timeout=5
+
+insmod part_msdos
+insmod part_gpt
+insmod ext2
+search --no-floppy --fs-uuid $fsuuid --set=root
+# UEFI PCs have no text mode: keep the graphics mode for the kernel.
+if [ "\$grub_platform" = "efi" ]; then
+    insmod all_video
+    set gfxpayload=keep
+fi
+EOF
+entry() {
+    cat >> "$cfg" << EOF
+
+menuentry "$NAME $VERSION - Linux ${1%%-*} ($2)" {
+        linux   /boot/vmlinuz-$1 root=PARTUUID=$partuuid ro quiet net.ifnames=0
+}
+EOF
+}
+default=$(readlink "$target/boot/vmlinuz"); default=${default#vmlinuz-}
+entry "$default" "newer PCs"
+for k in "$target"/boot/vmlinuz-*-lite; do
+    rel=${k##*/vmlinuz-}
+    [ "$rel" = "$default" ] || entry "$rel" "older and low-end PCs"
+done
+
+sync
+echo
+echo "$NAME is installed on $disk."
+echo "Remove the CD or USB stick and restart. Log in as $user; the desktop"
+echo "starts by itself. For administrator commands use: sudo COMMAND"
+read -rp "Press Enter to close." _
