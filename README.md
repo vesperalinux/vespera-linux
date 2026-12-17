@@ -2,7 +2,7 @@
 
 Vespera Linux is a lightweight independent Linux distribution for old and modern PCs, built from source.
 
-Developed by Alessandro De Luca.
+Developed by Alessandro De Luca and Marco De Luca.
 Website: https://vesperalinux.com - Contact: info@vesperalinux.com
 
 ## Build scripts
